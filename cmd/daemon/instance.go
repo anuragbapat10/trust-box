@@ -23,6 +23,7 @@ type runningInstance struct {
 	cmd        *exec.Cmd
 	logFile    *os.File
 	socketPath string
+	exited     chan struct{}
 }
 
 type InstanceServer struct {
@@ -38,20 +39,36 @@ func NewInstanceServer(logger *slog.Logger) *InstanceServer {
 	}
 }
 
+func socketPath(id string) string {
+	return fmt.Sprintf("/tmp/firecracker-%s.socket", id)
+}
+
+// newFirecrackerCmd builds the Firecracker process command. It is a
+// package-level variable so tests can substitute a fake Firecracker.
+var newFirecrackerCmd = func(sockPath string) *exec.Cmd {
+	return exec.Command("/usr/local/bin/firecracker", "--api-sock", sockPath)
+}
+
+// teardownGracePeriod is how long teardown waits after SIGTERM before
+// escalating to SIGKILL. A package-level variable so tests can shorten it.
+var teardownGracePeriod = 5 * time.Second
+
 func (s *InstanceServer) startup(ctx context.Context, id string) (*pb.NodeInstance, error) {
 	if id == "" {
 		return nil, fmt.Errorf("instance id cannot be empty")
 	}
 
-	socketPath := fmt.Sprintf("/tmp/firecracker-%s.socket", id)
+	// Define socket path
+	socketPath := socketPath(id)
 	_ = os.Remove(socketPath)
 
 	bootStart := time.Now()
 
-	// 1. Spawn Firecracker Process
-	cmd := exec.Command("/usr/local/bin/firecracker", "--api-sock", socketPath)
+	// Setup Firecracker Process
+	cmd := newFirecrackerCmd(socketPath)
 	cmd.Stdin = os.Stdin
 
+	// Define log file
 	logPath := fmt.Sprintf("/tmp/trust-box/firecracker-%s.log", id)
 	_ = os.MkdirAll(filepath.Dir(logPath), 0o755)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
@@ -61,18 +78,54 @@ func (s *InstanceServer) startup(ctx context.Context, id string) (*pb.NodeInstan
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 
-	fail := func(err error) (*pb.NodeInstance, error) {
+	// Define exited channel
+	exited := make(chan struct{})
+
+	fail := func() {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = logFile.Close()
-		_ = os.Remove(socketPath)
-		return nil, err
 	}
 
+	s.mu.Lock()
+	s.procs[id] = runningInstance{
+		cmd:        cmd,
+		logFile:    logFile,
+		socketPath: socketPath,
+		exited:     exited,
+	}
+	s.mu.Unlock()
+
+	// 1. Spawn Firecracker Process
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
+		close(exited)
+		s.mu.Lock()
+		delete(s.procs, id)
+		s.mu.Unlock()
 		return nil, fmt.Errorf("failed to start firecracker: %w", err)
 	}
+
+	// Reap and cleanup unexpectedly exited vm process
+	go func(id string, sockPath string, logFile *os.File) {
+		ctx := context.WithoutCancel(ctx)
+		if err := cmd.Wait(); err != nil {
+			s.logger.ErrorContext(ctx, "Firecracker process exited with error", slog.String("id", id), slog.String("error", err.Error()))
+		}
+
+		// Cleanup logic
+		_ = os.Remove(sockPath)
+		_ = logFile.Close()
+		close(exited)
+
+		s.mu.Lock()
+		if _, ok := s.procs[id]; ok {
+			delete(s.procs, id)
+			s.mu.Unlock()
+			s.logger.InfoContext(ctx, "Firecracker process exited unexpectedly", slog.String("id", id))
+		} else {
+			s.mu.Unlock()
+			s.logger.InfoContext(ctx, "Firecracker process was torn down", slog.String("id", id))
+		}
+	}(id, socketPath, logFile)
 
 	// Wait for the Unix socket to appear
 	socketReady := false
@@ -84,7 +137,8 @@ func (s *InstanceServer) startup(ctx context.Context, id string) (*pb.NodeInstan
 		time.Sleep(100 * time.Millisecond)
 	}
 	if !socketReady {
-		return fail(fmt.Errorf("firecracker socket %s did not appear in time", socketPath))
+		fail()
+		return nil, fmt.Errorf("firecracker socket %s did not appear in time", socketPath)
 	}
 
 	// Configure HTTP client to talk over Unix socket
@@ -104,7 +158,8 @@ func (s *InstanceServer) startup(ctx context.Context, id string) (*pb.NodeInstan
 		"vcpu_count":   1,
 		"mem_size_mib": 256,
 	}); err != nil {
-		return fail(fmt.Errorf("failed to configure machine: %w", err))
+		fail()
+		return nil, fmt.Errorf("failed to configure machine: %w", err)
 	}
 
 	// 3. Configure Boot Source (kernel)
@@ -114,18 +169,20 @@ func (s *InstanceServer) startup(ctx context.Context, id string) (*pb.NodeInstan
 		"kernel_image_path": filepath.Join(imgwd, "vmlinux"),
 		"boot_args":         "console=ttyS0 reboot=k panic=1 pci=off",
 	}); err != nil {
-		return fail(fmt.Errorf("failed to configure boot source: %w", err))
+		fail()
+		return nil, fmt.Errorf("failed to configure boot source: %w", err)
 	}
 
 	// 4. Configure Root Filesystem Drive
 	s.logger.InfoContext(ctx, "configuring rootfs", slog.String("id", id))
 	if err := putJSON(httpClient, base+"/drives/rootfs", map[string]any{
-		"drive_id":     "rootfs",
-		"path_on_host": filepath.Join(imgwd, "rootfs.ext4"),
+		"drive_id":       "rootfs",
+		"path_on_host":   filepath.Join(imgwd, "rootfs.ext4"),
 		"is_root_device": true,
-		"is_read_only": false,
+		"is_read_only":   false,
 	}); err != nil {
-		return fail(fmt.Errorf("failed to configure rootfs: %w", err))
+		fail()
+		return nil, fmt.Errorf("failed to configure rootfs: %w", err)
 	}
 
 	// 5. Start Instance
@@ -133,16 +190,9 @@ func (s *InstanceServer) startup(ctx context.Context, id string) (*pb.NodeInstan
 	if err := putJSON(httpClient, base+"/actions", map[string]string{
 		"action_type": "InstanceStart",
 	}); err != nil {
-		return fail(fmt.Errorf("failed to start instance: %w", err))
+		fail()
+		return nil, fmt.Errorf("failed to start instance: %w", err)
 	}
-
-	s.mu.Lock()
-	s.procs[id] = runningInstance{
-		cmd:        cmd,
-		logFile:    logFile,
-		socketPath: socketPath,
-	}
-	s.mu.Unlock()
 
 	s.logger.InfoContext(ctx, "microVM successfully booted", slog.String("id", id), slog.Duration("cold_boot", time.Since(bootStart)))
 
@@ -158,45 +208,33 @@ func (s *InstanceServer) teardown(ctx context.Context, id string) error {
 		return fmt.Errorf("instance id cannot be empty")
 	}
 
-	socketPath := fmt.Sprintf("/tmp/firecracker-%s.socket", id)
-
 	s.mu.Lock()
-	ri, ok := s.procs[id]
-	delete(s.procs, id)
-	s.mu.Unlock()
+	if ri, ok := s.procs[id]; ok {
+		delete(s.procs, id)
+		s.mu.Unlock()
 
-	if !ok {
-		_ = os.Remove(socketPath)
-		s.logger.InfoContext(ctx, "instance not running; removed stale socket", slog.String("id", id))
-		return nil
-	}
+		if ri.cmd != nil && ri.cmd.Process != nil {
+			_ = ri.cmd.Process.Signal(syscall.SIGTERM)
 
-	if ri.cmd != nil && ri.cmd.Process != nil {
-		_ = ri.cmd.Process.Signal(syscall.SIGTERM)
-
-		done := make(chan error, 1)
-		go func() {
-			done <- ri.cmd.Wait()
-		}()
-
-		select {
-		case err := <-done:
-			if err != nil {
-				s.logger.WarnContext(ctx, "firecracker exited with error", slog.String("id", id), slog.String("error", err.Error()))
+			select {
+			case <-ri.exited:
+				s.logger.InfoContext(ctx, "firecracker exited after SIGTERM", slog.String("id", id))
+			case <-time.After(teardownGracePeriod):
+				s.logger.WarnContext(ctx, "firecracker did not exit after SIGTERM; killing", slog.String("id", id))
+				_ = ri.cmd.Process.Kill()
+				<-ri.exited
+				s.logger.InfoContext(ctx, "firecracker exited after SIGKILL", slog.String("id", id))
 			}
-		case <-time.After(5 * time.Second):
-			s.logger.WarnContext(ctx, "firecracker did not exit after SIGTERM; killing", slog.String("id", id))
-			_ = ri.cmd.Process.Kill()
-			<-done
 		}
-	}
 
-	if ri.logFile != nil {
-		_ = ri.logFile.Close()
-	}
+	} else {
+		s.mu.Unlock()
+		s.logger.InfoContext(ctx, "instance not running; checking for stale socket", slog.String("id", id))
+		sockPath := socketPath(id)
+		if err := os.Remove(sockPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to remove socket %s: %w", sockPath, err)
+		}
 
-	if err := os.Remove(ri.socketPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove socket %s: %w", ri.socketPath, err)
 	}
 
 	s.logger.InfoContext(ctx, "microVM torn down", slog.String("id", id))
@@ -229,4 +267,3 @@ func putJSON(client *http.Client, url string, payload any) error {
 
 	return nil
 }
-
